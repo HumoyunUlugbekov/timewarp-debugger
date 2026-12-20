@@ -23,11 +23,13 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from .stackrecorder import StackRecorder
 from .trace import Trace
 
 REQUEST_TIMEOUT = 30.0
@@ -173,6 +175,9 @@ class Adapter:
     # its own, with a short time limit.
     pretty_off: Optional[str] = None
     pretty_on: Optional[str] = None
+    init_commands: List[str] = field(default_factory=list)  # debugger console commands run at the first stop
+    request: str = "launch"  # "attach" for adapters that start the program themselves (Ruby's rdbg)
+    noise_prefixes: tuple = ()  # lines the adapter prints on stdout that are not the program's output
     adapter_id: str = "timewarp"
 
 
@@ -200,17 +205,63 @@ def preset(language: str, program: str, args: List[str], root: str) -> Adapter:
         return Adapter("go", [dlv, "dap", "--listen=127.0.0.1:{port}"], {
             "mode": "debug", "program": program, "args": args, "cwd": root, "stopOnEntry": False},
             tcp=True, entry_function="main.main", launch_first=True, adapter_id="go")
-    if language in ("c", "cpp"):  # pass the compiled binary, built with -g
-        language = language
+    if language == "ruby":
+        rdbg = _find("rdbg")
+        if not rdbg:
+            raise DapError("rdbg not found. Install it: gem install debug")
+        return Adapter("ruby", [rdbg, "--open=vscode", "--host", "127.0.0.1", "--port", "{port}", program] + list(args),
+                       {"type": "rdbg", "request": "attach"}, tcp=True, request="attach", adapter_id="rdbg",
+                       noise_prefixes=("DEBUGGER:", "Launching:", "Use the command-line"))
+    if language in COMPILED:
         gdb = _find("gdb")
         if not gdb:
             raise DapError("gdb not found (gdb 14 or newer is needed for its DAP mode)")
+        spec = COMPILED[language]
         return Adapter(language, [gdb, "-i", "dap"], {
             "program": program, "args": args, "cwd": root,
             "stopAtBeginningOfMainSubprogram": True}, adapter_id="gdb",
-            pretty_off="disable pretty-printer", pretty_on="enable pretty-printer")
+            pretty_off="disable pretty-printer", pretty_on="enable pretty-printer",
+            init_commands=list(spec.get("init", lambda: [])()))
     raise DapError("no built-in adapter for %r (use --adapter-cmd for others)" % language)
 
+
+
+
+def _rust_printers() -> List[str]:
+    """gdb only loads Rust's pretty-printers through the rust-gdb wrapper; do the same here."""
+    try:
+        sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, timeout=20).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    script = os.path.join(sysroot, "lib", "rustlib", "etc", "gdb_load_rust_pretty_printers.py")
+    return ["source " + script] if os.path.isfile(script) else []
+
+
+# Compiled languages that are debugged through gdb. `compile` turns a source file into a
+# binary with debug info ({src} and {out} are filled in); a path that is already a binary is used as is.
+COMPILED: Dict[str, Dict[str, Any]] = {
+    "c": {"ext": (".c",), "compile": ["gcc", "-g", "-O0", "-o", "{out}", "{src}"]},
+    "cpp": {"ext": (".cpp", ".cc", ".cxx"), "compile": ["g++", "-g", "-O0", "-o", "{out}", "{src}"]},
+    "fortran": {"ext": (".f90", ".f95", ".f03", ".f"), "compile": ["gfortran", "-g", "-O0", "-o", "{out}", "{src}"]},
+    "d": {"ext": (".d",), "compile": ["gdc", "-g", "-O0", "-o", "{out}", "{src}"]},
+    "pascal": {"ext": (".pas", ".pp"), "compile": ["fpc", "-g", "-O-", "-o{out}", "{src}"]},
+    "ada": {"ext": (".adb",), "compile": ["gnatmake", "-g", "-O0", "-D", "{outdir}", "-o", "{out}", "{src}"]},
+    "rust": {"ext": (".rs",), "compile": ["rustc", "-g", "-C", "opt-level=0", "-o", "{out}", "{src}"],
+             "init": _rust_printers},
+}
+
+
+def compile_source(language: str, source: str, outdir: str) -> str:
+    """Compile `source` with debug info into `outdir`; returns the binary's path."""
+    spec = COMPILED[language]
+    out = os.path.join(outdir, os.path.splitext(os.path.basename(source))[0])
+    cmd = [part.format(src=source, out=out, outdir=outdir) for part in spec["compile"]]
+    if not shutil.which(cmd[0]):
+        raise DapError("%s is not installed (needed to compile %s)" % (cmd[0], os.path.basename(source)))
+    done = subprocess.run(cmd, capture_output=True, text=True, cwd=outdir)
+    if done.returncode != 0:
+        raise DapError("compiling failed:\n" + (done.stderr or done.stdout))
+    return out
 
 # --------------------------------------------------------------- recorder
 def _free_port() -> int:
@@ -224,21 +275,14 @@ def _short(text: str) -> str:
     return text if len(text) <= MAX_VALUE else text[: MAX_VALUE - 1] + "…"
 
 
-class DapRecorder:
+class DapRecorder(StackRecorder):
     def __init__(self, adapter: Adapter, root: str, max_events: int = 100_000, log=None):
+        super().__init__(root, max_events)
         self.adapter = adapter
-        self.root = os.path.realpath(root)
-        self.max_events = max_events
-        self.trace = Trace()
-        self.truncated = False
-        self.error: Optional[str] = None
         self._log = log or (lambda msg: None)
         self._proc: Optional[subprocess.Popen] = None
         self._sock: Optional[socket.socket] = None
         self._client: Optional[DapClient] = None
-        self._file_idx: Dict[str, int] = {}
-        self._stack: List[Dict[str, Any]] = []  # our view of the call stack, bottom first
-        self._next_fid = 0
         self._reached_user_code = False
         self._outside = 0
         self._running = False
@@ -272,8 +316,9 @@ class DapRecorder:
         """Delve runs the program with the adapter's own stdout: capture it."""
         try:
             for raw in iter(self._proc.stdout.readline, b""):
-                if self._running:
-                    self._add_output(raw.decode("utf-8", "replace"))
+                text = raw.decode("utf-8", "replace")
+                if self._running and not text.startswith(self.adapter.noise_prefixes):
+                    self._add_output(text)
         except (OSError, ValueError):
             pass
 
@@ -299,27 +344,7 @@ class DapRecorder:
 
     # ---- helpers
     def _is_user(self, frame: Dict[str, Any]) -> bool:
-        path = (frame.get("source") or {}).get("path")
-        if not path:
-            return False
-        real = os.path.realpath(path)
-        return real.startswith(self.root + os.sep) and "site-packages" not in real
-
-    def _file_index(self, path: str) -> int:
-        real = os.path.realpath(path)
-        if real not in self._file_idx:
-            self._file_idx[real] = len(self.trace.files)
-            self.trace.files.append(real)
-        return self._file_idx[real]
-
-    def _emit(self, kind: str, node: Dict[str, Any], changed, gone=None, r=None, depth=None) -> None:
-        ev = {"k": kind, "f": node["file"], "l": node["line"], "n": node["name"], "i": node["fid"],
-              "d": depth if depth is not None else len(self._stack), "c": changed}
-        if gone:
-            ev["x"] = gone
-        if r is not None:
-            ev["r"] = r
-        self.trace.events.append(ev)
+        return self.is_user_path((frame.get("source") or {}).get("path"))
 
     def _variables(self, reference: int, count: Optional[int] = None) -> List[Dict[str, Any]]:
         args: Dict[str, Any] = {"variablesReference": reference}
@@ -329,10 +354,16 @@ class DapRecorder:
             return self._client.request_or_cancel("variables", args, VARIABLES_TIMEOUT).get("variables", [])
         except DapTimeout:
             return []  # the stalled read was cancelled; carry on without these values
+        except DapError as exc:  # e.g. "Cannot access memory": one unreadable variable must not end the recording
+            self._log("could not read variables: %s" % exc)
+            return []
 
-    def _repl(self, command: str, frame_id: int) -> None:
+    def _repl(self, command: str, frame_id: Optional[int]) -> None:
+        args: Dict[str, Any] = {"expression": command, "context": "repl"}
+        if frame_id is not None:
+            args["frameId"] = frame_id
         try:
-            self._client.request("evaluate", {"expression": command, "context": "repl", "frameId": frame_id}, 15)
+            self._client.request("evaluate", args, 15)
         except DapError:
             pass
 
@@ -404,13 +435,16 @@ class DapRecorder:
         raw_mode = bool(self.adapter.pretty_off)
         scopes = self._client.request("scopes", {"frameId": frame_id}).get("scopes", [])
         wanted = [s for s in scopes if any(w in s.get("name", "").lower() for w in ("local", "argument"))]
+        if not wanted:  # an adapter that names its locals differently: anything that is clearly not another kind
+            wanted = [s for s in scopes[:1] if not any(w in s.get("name", "").lower()
+                                                       for w in ("regist", "global", "static", "special"))]
         if raw_mode:
             self._repl(self.adapter.pretty_off, frame_id)
         try:
-            for scope in wanted or scopes[:1]:
+            for scope in wanted:
                 for var in self._variables(scope["variablesReference"]):
                     name = var.get("name", "")
-                    if (name.startswith(("__", "~")) or name in _SKIP_VARIABLE_NAMES
+                    if (name.startswith(("__", "~", "%")) or name in _SKIP_VARIABLE_NAMES
                             or var.get("type") in _SKIP_VARIABLE_TYPES):
                         continue
                     value = var.get("value", "")
@@ -441,45 +475,12 @@ class DapRecorder:
             return False
         self._reached_user_code = True
         user = [f for f in reversed(frames) if self._is_user(f)]  # bottom first
-        names = [f["name"] for f in user]
-        common = 0
-        while (common < len(self._stack) and common < len(names)
-               and self._stack[common]["name"] == names[common]):
-            common += 1
-
-        for node in reversed(self._stack[common:]):  # functions we left
-            self._emit("return", node, {}, depth=len(self._stack))
-            self._stack.pop()
-        top_frame = user[-1]
-        variables = self._locals(top_frame["id"], top_frame["name"])
-        pushed = False
-        for frame in user[common:]:  # functions we entered
-            node = {"fid": self._next_fid, "name": frame["name"], "line": frame.get("line", 0),
-                    "file": self._file_index(frame["source"]["path"]), "snap": {}}
-            self._next_fid += 1
-            self._stack.append(node)
-            is_top = frame is top_frame
-            node["snap"] = dict(variables) if is_top else {}
-            self._emit("call", node, dict(node["snap"]))
-            pushed = True
-        if pushed:
-            return True
-
-        node = self._stack[-1]
-        node["line"] = top_frame.get("line", node["line"])
-        old = node["snap"]
-        changed = {k: v for k, v in variables.items() if old.get(k) != v}
-        gone = [k for k in old if k not in variables]
-        node["snap"] = variables
-        reason = body.get("reason")
-        if reason == "exception":
-            self._emit("exception", node, changed, gone, r=_short(body.get("text") or body.get("description") or "exception"))
-        elif (not changed and not gone and self._outside == 0 and getattr(self, "_last_line", None) == node["line"]
-              and getattr(self, "_last_fid", None) == node["fid"]):
-            pass  # landed back on the same line after stepping out of library code
-        else:
-            self._emit("line", node, changed, gone)
-        self._last_line, self._last_fid = node["line"], node["fid"]
+        variables = self._locals(user[-1]["id"], user[-1]["name"])
+        self.record_stop(
+            [{"name": f["name"], "path": f["source"]["path"], "line": f.get("line", 0)} for f in user],
+            variables, reason=body.get("reason"),
+            text=_short(body.get("text") or body.get("description") or "exception"),
+            dedupe=self._outside == 0)
         return True
 
     # ---- main loop
@@ -491,23 +492,15 @@ class DapRecorder:
             self.error = str(exc)
         finally:
             self._close()
-        for path in self.trace.files:
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    self.trace.sources[path] = fh.read()
-            except (OSError, UnicodeDecodeError):
-                self.trace.sources[path] = ""
-        self.trace.meta = {"language": self.adapter.language, "script": self.adapter.launch.get("program"),
-                           "adapter": os.path.basename(self.adapter.command[0]), "events": len(self.trace.events),
-                           "truncated": self.truncated, "error": self.error}
-        return self.trace
+        return self.finish({"language": self.adapter.language, "script": self.adapter.launch.get("program"),
+                            "adapter": os.path.basename(self.adapter.command[0])})
 
     def _session(self) -> None:
         c = self._client
         c.request("initialize", {"adapterID": self.adapter.adapter_id, "clientID": "timewarp",
                                  "linesStartAt1": True, "columnsStartAt1": True, "pathFormat": "path"},
                   timeout=LAUNCH_TIMEOUT)
-        launch_seq = c.send("launch", self.adapter.launch)
+        launch_seq = c.send(self.adapter.request, self.adapter.launch)
         launch_done = False
         if self.adapter.launch_first:
             c.wait(launch_seq, LAUNCH_TIMEOUT)
@@ -565,6 +558,10 @@ class DapRecorder:
             if len(self.trace.events) >= self.max_events:
                 self.truncated = True
                 break
+            if self.adapter.init_commands:
+                for command in self.adapter.init_commands:
+                    self._repl(command, None)
+                self.adapter.init_commands = []
             recorded = self._on_stop(body)
             self._outside = 0 if recorded else self._outside + 1
             thread = getattr(self, "_thread", body.get("threadId") or 1)
@@ -585,10 +582,7 @@ class DapRecorder:
                     c.request("continue", {"threadId": thread})
                 except DapError:
                     break
-        # close the call tree for whatever was still running
-        for node in reversed(self._stack):
-            self._emit("return", node, {}, depth=len(self._stack))
-            self._stack.pop()
+        self.close_open_frames()
 
     def _add_output(self, text: str) -> None:
         with self._out_lock:
@@ -604,8 +598,20 @@ class DapRecorder:
 def record_dap(language: str, program: str, args: Optional[List[str]] = None,
                root: Optional[str] = None, max_events: int = 100_000,
                adapter: Optional[Adapter] = None, log=None) -> Trace:
-    """Record `program` by driving a debug adapter. Returns the trace."""
+    """Record `program` by driving a debug adapter. Returns the trace.
+
+    For compiled languages `program` may be a source file: it is compiled with debug info first.
+    """
     program = os.path.realpath(program)
     root = os.path.realpath(root or os.path.dirname(program))
-    adapter = adapter or preset(language, program, list(args or []), root)
-    return DapRecorder(adapter, root, max_events=max_events, log=log).run()
+    tmp = None
+    try:
+        spec = COMPILED.get(language)
+        if adapter is None and spec and program.endswith(spec["ext"]):
+            tmp = tempfile.mkdtemp(prefix="timewarp-build-")
+            program = compile_source(language, program, tmp)
+        adapter = adapter or preset(language, program, list(args or []), root)
+        return DapRecorder(adapter, root, max_events=max_events, log=log).run()
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)

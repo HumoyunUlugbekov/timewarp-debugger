@@ -8,7 +8,9 @@ import os
 import shlex
 import sys
 
+from .cdp import CdpError, record_node
 from .dap import Adapter, DapError, record_dap
+from .jdi import JdiError, record_java
 from .pytracer import record
 from .replay import Replay
 from .server import serve
@@ -35,8 +37,8 @@ def main(argv=None) -> int:
     p_rec.add_argument("script")
     p_rec.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the script")
     p_rec.add_argument("-o", "--output", help="trace file (default: <script>.twt)")
-    p_rec.add_argument("-l", "--language", default="python", choices=["python", "go", "c", "cpp"],
-                       help="python uses the built-in tracer; go, c and cpp (and --dap) drive a debug adapter")
+    p_rec.add_argument("-l", "--language", default="python", choices=["python", "go", "c", "cpp", "rust", "javascript", "java", "ruby", "fortran", "d", "pascal", "ada"],
+                       help="python uses the built-in tracer; javascript uses Node's inspector and java the JDK's debug interface; every other language (and --dap) drives a debug adapter")
     p_rec.add_argument("--dap", action="store_true", help="record Python through debugpy instead of the built-in tracer")
     p_rec.add_argument("--root", help="only record code under this directory (default: the program's directory)")
     p_rec.add_argument("--adapter-cmd", help="command of any other DAP adapter, e.g. 'node js-debug/src/dapDebugServer.js {port}'")
@@ -57,8 +59,15 @@ def main(argv=None) -> int:
 
     if ns.cmd == "record":
         out = ns.output or os.path.splitext(ns.script)[0] + ".twt"
-        use_dap = ns.dap or ns.language != "python" or bool(ns.adapter_cmd)
-        if not use_dap:
+        own = {"javascript": record_node, "java": record_java}  # recorders that need no debug adapter
+        use_dap = ns.dap or ns.language not in ("python", *own) or bool(ns.adapter_cmd)
+        if ns.language in own and not ns.adapter_cmd:
+            try:
+                trace = own[ns.language](ns.script, ns.args, root=ns.root, max_events=ns.max_events or 100_000)
+            except (CdpError, JdiError) as exc:
+                print("timewarp: %s" % exc, file=sys.stderr)
+                return 1
+        elif not use_dap:
             trace = record(ns.script, ns.args, max_events=ns.max_events or 500_000)
         else:
             adapter = None

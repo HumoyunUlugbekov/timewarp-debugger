@@ -20,7 +20,7 @@ timewarp = "timewarp.cli:main"
 packages = ["timewarp"]
 
 [tool.setuptools.package-data]
-timewarp = ["static/*.html"]
+timewarp = ["static/*.html", "java/*.java"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
