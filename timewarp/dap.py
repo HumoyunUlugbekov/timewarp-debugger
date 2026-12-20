@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import shutil
 import socket
 import subprocess
@@ -31,7 +32,8 @@ from .trace import Trace
 
 REQUEST_TIMEOUT = 30.0
 LAUNCH_TIMEOUT = 180.0  # compiling a Go program can take a while
-VARIABLES_TIMEOUT = 3.0  # reading variables normally takes milliseconds
+VARIABLES_TIMEOUT = 5.0  # reading variables normally takes milliseconds
+EVALUATE_TIMEOUT = 1.0   # asking for one container's readable form
 MAX_STACK = 64
 MAX_VALUE = 80
 
@@ -165,10 +167,12 @@ class Adapter:
     tcp: bool = False  # adapter listens on a port ({port} in command) instead of stdio
     entry_function: Optional[str] = None  # run to this function first (Go: main.main)
     launch_first: bool = False  # adapter finishes `launch` before it accepts configuration (Delve)
-    # command run (as a debugger console command) when reading variables stalls; gdb's C++
-    # pretty-printers can hang on containers that are not constructed yet
-    stall_fix: Optional[str] = None
-    stall_restore: Optional[str] = None  # undoes stall_fix at the next stop
+    # Pretty-printers (gdb's std::map/std::vector, ...) can hang on data that is not constructed
+    # yet. For such adapters the locals are listed with pretty-printing switched off by this
+    # console command (it never hangs); each container is then asked for in readable form on
+    # its own, with a short time limit.
+    pretty_off: Optional[str] = None
+    pretty_on: Optional[str] = None
     adapter_id: str = "timewarp"
 
 
@@ -204,7 +208,7 @@ def preset(language: str, program: str, args: List[str], root: str) -> Adapter:
         return Adapter(language, [gdb, "-i", "dap"], {
             "program": program, "args": args, "cwd": root,
             "stopAtBeginningOfMainSubprogram": True}, adapter_id="gdb",
-            stall_fix="disable pretty-printer", stall_restore="enable pretty-printer")
+            pretty_off="disable pretty-printer", pretty_on="enable pretty-printer")
     raise DapError("no built-in adapter for %r (use --adapter-cmd for others)" % language)
 
 
@@ -238,7 +242,7 @@ class DapRecorder:
         self._reached_user_code = False
         self._outside = 0
         self._running = False
-        self._stall_fixed = False
+        self._backoff: Dict[tuple, List[int]] = {}  # (function, variable) -> [stops to skip, next penalty]
         self._out_lock = threading.Lock()
 
     # ---- connection
@@ -317,51 +321,112 @@ class DapRecorder:
             ev["r"] = r
         self.trace.events.append(ev)
 
-    def _variables(self, reference: int, frame_id: int) -> List[Dict[str, Any]]:
+    def _variables(self, reference: int, count: Optional[int] = None) -> List[Dict[str, Any]]:
+        args: Dict[str, Any] = {"variablesReference": reference}
+        if count:
+            args["count"] = count
         try:
-            body = self._client.request_or_cancel("variables", {"variablesReference": reference}, VARIABLES_TIMEOUT)
+            return self._client.request_or_cancel("variables", args, VARIABLES_TIMEOUT).get("variables", [])
         except DapTimeout:
-            if not self.adapter.stall_fix or self._stall_fixed:
-                return []
-            self._stall_fixed = True
-            self._log("reading variables stalled; applying %r" % self.adapter.stall_fix)
-            self._client.request("evaluate", {"expression": self.adapter.stall_fix, "context": "repl",
-                                              "frameId": frame_id}, 15)
-            try:
-                body = self._client.request_or_cancel("variables", {"variablesReference": reference}, VARIABLES_TIMEOUT)
-            except DapError:
-                return []
-        return body.get("variables", [])
+            return []  # the stalled read was cancelled; carry on without these values
 
-    def _locals(self, frame_id: int) -> Dict[str, str]:
+    def _repl(self, command: str, frame_id: int) -> None:
+        try:
+            self._client.request("evaluate", {"expression": command, "context": "repl", "frameId": frame_id}, 15)
+        except DapError:
+            pass
+
+    @staticmethod
+    def _as_text(children: List[Dict[str, Any]], more: bool) -> Optional[str]:
+        shown = children[:10]
+        if not shown:
+            return None
+        tail = ", ..." if more or len(children) > len(shown) else ""
+        if all(c.get("name", "").lstrip("[").rstrip("]").isdigit() for c in shown):  # array
+            return "[" + ", ".join(c.get("value", "") for c in shown) + tail + "]"
+        return "{" + ", ".join("%s=%s" % (c.get("name"), c.get("value", "")) for c in shown) + tail + "}"
+
+    def _expand(self, reference: int, fallback: str) -> str:
+        """Some adapters (gdb) give arrays/structs an empty value: show their first items."""
+        children = self._variables(reference, count=11)
+        return self._as_text(children, False) or fallback
+
+    def _pretty(self, name: str, function: str, frame_id: int) -> Optional[str]:
+        """Readable form of one container (e.g. 'std::vector of length 3 = [3, 5, 2]').
+
+        Returns None to keep the plain expansion. A variable whose printer stalls is
+        skipped for the next 2, then 4, then 8 stops (it is probably not initialised yet).
+        """
+        key = (function, name)
+        wait = self._backoff.get(key)
+        if wait and wait[0] > 0:
+            wait[0] -= 1
+            return None
+        try:
+            body = self._client.request_or_cancel(
+                "evaluate", {"expression": name, "context": "watch", "frameId": frame_id}, EVALUATE_TIMEOUT)
+        except DapTimeout:
+            penalty = min((wait[1] if wait else 1) * 2, 8)
+            self._backoff[key] = [penalty, penalty]
+            self._log("%s() %s: readable form stalled, skipping it for %d stops" % (function, name, penalty))
+            return None
+        except DapError:
+            return None
+        self._backoff.pop(key, None)
+        result = body.get("result", "")
+        ref = body.get("variablesReference")
+        if re.fullmatch(r"\{[^={}]*\}", result):  # gdb prints a plain array as {1, 2, 3}
+            return "[" + result[1:-1] + "]"
+        if result.startswith("{") or not (result or ref):
+            return result or None  # a struct printed in one piece already shows its values
+        if not ref:
+            return result
+        try:  # printer summary ("std::vector of length 3") or struct (empty result): read the children
+            kids = self._client.request_or_cancel(
+                "variables", {"variablesReference": ref, "count": 11}, EVALUATE_TIMEOUT).get("variables", [])
+        except DapTimeout:
+            penalty = min((wait[1] if wait else 1) * 2, 8)
+            self._backoff[key] = [penalty, penalty]
+            self._log("%s() %s: reading its elements stalled, skipping it for %d stops" % (function, name, penalty))
+            return result or None
+        except DapError:
+            return result or None
+        items = self._as_text(kids, False)
+        if not result:
+            return items  # struct: {field=value, ...}, nested containers already in readable form
+        if items and items.startswith("["):
+            result = "%s = %s" % (result, items)
+        return result
+
+    def _locals(self, frame_id: int, function: str) -> Dict[str, str]:
         out: Dict[str, str] = {}
+        candidates: List[str] = []
+        raw_mode = bool(self.adapter.pretty_off)
         scopes = self._client.request("scopes", {"frameId": frame_id}).get("scopes", [])
         wanted = [s for s in scopes if any(w in s.get("name", "").lower() for w in ("local", "argument"))]
-        for scope in wanted or scopes[:1]:
-            for var in self._variables(scope["variablesReference"], frame_id):
-                name = var.get("name", "")
-                if (name.startswith(("__", "~")) or name in _SKIP_VARIABLE_NAMES
-                        or var.get("type") in _SKIP_VARIABLE_TYPES):
-                    continue
-                value = var.get("value", "")
-                if (not value or value.endswith("{...}")) and var.get("variablesReference"):
-                    value = self._expand(var["variablesReference"], value, frame_id)
-                out[name] = _short(value)
-        return out
-
-    def _expand(self, reference: int, fallback: str, frame_id: int) -> str:
-        """Some adapters (gdb) give arrays/structs an empty value: show their first items."""
+        if raw_mode:
+            self._repl(self.adapter.pretty_off, frame_id)
         try:
-            children = self._variables(reference, frame_id)
-        except DapError:
-            return fallback
-        if not children:
-            return fallback
-        shown = children[:10]
-        more = ", ..." if len(children) > len(shown) else ""
-        if all(c.get("name", "").lstrip("[").rstrip("]").isdigit() for c in shown):  # array
-            return "[" + ", ".join(c.get("value", "") for c in shown) + more + "]"
-        return "{" + ", ".join("%s=%s" % (c.get("name"), c.get("value", "")) for c in shown) + more + "}"
+            for scope in wanted or scopes[:1]:
+                for var in self._variables(scope["variablesReference"]):
+                    name = var.get("name", "")
+                    if (name.startswith(("__", "~")) or name in _SKIP_VARIABLE_NAMES
+                            or var.get("type") in _SKIP_VARIABLE_TYPES):
+                        continue
+                    value = var.get("value", "")
+                    if (not value or value.endswith("{...}")) and var.get("variablesReference"):
+                        value = self._expand(var["variablesReference"], value)
+                        candidates.append(name)
+                    out[name] = _short(value)
+        finally:
+            if raw_mode:
+                self._repl(self.adapter.pretty_on, frame_id)
+        if raw_mode:
+            for name in candidates:
+                pretty = self._pretty(name, function, frame_id)
+                if pretty is not None:
+                    out[name] = _short(pretty)
+        return out
 
     # ---- one stop -> trace events
     def _on_stop(self, body: Dict[str, Any]) -> bool:
@@ -374,13 +439,6 @@ class DapRecorder:
         frames = self._client.request("stackTrace", {"threadId": thread, "levels": MAX_STACK}).get("stackFrames", [])
         if not frames or not self._is_user(frames[0]):
             return False
-        if self._stall_fixed and self.adapter.stall_restore:  # the stall was about uninitialised data: try normally again
-            try:
-                self._client.request("evaluate", {"expression": self.adapter.stall_restore, "context": "repl",
-                                                  "frameId": frames[0]["id"]}, 15)
-            except DapError:
-                pass
-            self._stall_fixed = False
         self._reached_user_code = True
         user = [f for f in reversed(frames) if self._is_user(f)]  # bottom first
         names = [f["name"] for f in user]
@@ -393,7 +451,7 @@ class DapRecorder:
             self._emit("return", node, {}, depth=len(self._stack))
             self._stack.pop()
         top_frame = user[-1]
-        variables = self._locals(top_frame["id"])
+        variables = self._locals(top_frame["id"], top_frame["name"])
         pushed = False
         for frame in user[common:]:  # functions we entered
             node = {"fid": self._next_fid, "name": frame["name"], "line": frame.get("line", 0),

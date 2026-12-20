@@ -85,35 +85,41 @@ def test_max_events_truncates(tmp_path):
     assert len([e for e in trace.events if e["k"] != "return"]) == 5
 
 
-def test_stalled_variables_are_cancelled_fixed_and_restored(tmp_path):
-    main = lambda line: {"name": "main", "line": line}
+def test_stalled_container_is_cancelled_and_backed_off(tmp_path):
+    """gdb's pretty-printer hangs on a container that is not constructed yet."""
     src = tmp_path / "prog.py"
     src.write_text("x\n" * 20)
     script = tmp_path / "script.json"
+    main = lambda line: {"name": "main", "line": line, "path": str(src)}
     stops = [
-        {"frames": [main(1)], "vars": {"a": "1"}},
-        {"frames": [main(2)], "vars": {"a": "2"}, "stall": True},   # adapter hangs on this one
-        {"frames": [main(3)], "vars": {"a": "3"}, "stall": True},   # ...and would hang again if not restored
+        {"frames": [main(1)], "vars": {}, "containers": {"c": ["1", "2"]}},
+        {"frames": [main(2)], "vars": {}, "containers": {"c": ["3", "4"]}, "stall": True},  # hangs
+        {"frames": [main(3)], "vars": {}, "containers": {"c": ["5", "6"]}, "stall": True},  # skipped: backoff
+        {"frames": [main(4)], "vars": {}, "containers": {"c": ["7", "8"]}, "stall": True},  # skipped: backoff
+        {"frames": [main(5)], "vars": {}, "containers": {"c": ["9", "10"]}},                # retried: works
     ]
-    for st in stops:
-        st["frames"][0]["path"] = str(src)
     script.write_text(json.dumps({"stops": stops}))
     os.environ["FAKE_SCRIPT"] = str(script)
     import timewarp.dap as dap
 
-    old = dap.VARIABLES_TIMEOUT
-    dap.VARIABLES_TIMEOUT = 0.5
+    old = dap.EVALUATE_TIMEOUT
+    dap.EVALUATE_TIMEOUT = 0.4
     try:
         adapter = Adapter("fake", [sys.executable, os.path.join(HERE, "fake_adapter.py")], {"program": str(src)},
-                          stall_fix="disable pretty-printer", stall_restore="enable pretty-printer")
+                          pretty_off="disable pretty-printer", pretty_on="enable pretty-printer")
         logs = []
         trace = record_dap("fake", str(src), adapter=adapter, root=str(tmp_path), log=logs.append)
     finally:
-        dap.VARIABLES_TIMEOUT = old
+        dap.EVALUATE_TIMEOUT = old
     assert trace.meta["error"] is None
-    # every stop still produced its values: the stall was cancelled and the read retried
-    assert [e["c"].get("a") for e in trace.events if e["k"] != "return"] == ["1", "2", "3"]
-    assert len(logs) == 2  # fixed twice: once per stalled stop, restored in between
+    assert [e["c"].get("c") for e in trace.events if e["k"] != "return"] == [
+        "pretty(2) = [1, 2]",   # readable form
+        "[3, 4]",               # stalled: cancelled, plain expansion instead
+        "[5, 6]",               # not even asked (backoff)
+        "[7, 8]",               # not even asked (backoff)
+        "pretty(2) = [9, 10]",  # asked again, works
+    ]
+    assert len(logs) == 1  # the stall happened exactly once
 
 
 def test_missing_adapter_gives_clear_error(tmp_path):

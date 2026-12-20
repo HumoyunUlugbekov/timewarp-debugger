@@ -2,7 +2,11 @@
 
 Reads a JSON script from the file named by $FAKE_SCRIPT:
     {"stops": [{"frames": [{"name", "line", "path"}, ...top first...],
-                "vars": {"x": "1"}, "output": "text printed before this stop"}, ...]}
+                "vars": {"x": "1"}, "output": "text printed before this stop",
+                "containers": {"name": ["child", ...]}, "stall": true}, ...]}
+`containers` list with an empty value in the raw listing; asking for one in readable form
+(evaluate, context "watch") answers "pretty(N)", or hangs when the stop has "stall" and
+pretty-printing is on, like gdb on an unconstructed std::map.
 After the last stop the next step request ends the program.
 """
 import json
@@ -15,8 +19,8 @@ rin, rout = sys.stdin.buffer, sys.stdout.buffer
 seq = 0
 current = -1
 pending_launch = None
-stalled = None   # a `variables` request we deliberately never answer (until cancelled)
-fixed = False    # set by evaluate("... disable ..."), cleared by evaluate("... enable ...")
+stalled = None   # a request we deliberately never answer (until it is cancelled)
+pretty = True    # pretty-printing: switched by console commands containing "disable" / "enable"
 
 
 def send(msg):
@@ -89,18 +93,33 @@ while True:
     elif cmd == "cancel":
         respond(req)
         if stalled:
-            send({"type": "response", "request_seq": stalled["seq"], "command": "variables",
+            send({"type": "response", "request_seq": stalled["seq"], "command": stalled["command"],
                   "success": False, "message": "cancelled"})
             stalled = None
     elif cmd == "evaluate":
-        fixed = "disable" in req["arguments"]["expression"]
-        respond(req, {"result": "", "variablesReference": 0})
+        args = req["arguments"]
+        containers = stops[current].get("containers", {})
+        if args.get("context") == "repl":
+            pretty = "disable" not in args["expression"]
+            respond(req, {"result": "", "variablesReference": 0})
+        elif args["expression"] in containers:
+            if stops[current].get("stall") and pretty:
+                stalled = req
+                continue
+            name = args["expression"]
+            ref = 100 + list(containers).index(name)
+            respond(req, {"result": "pretty(%d)" % len(containers[name]), "variablesReference": ref})
+        else:
+            respond(req, {"result": stops[current]["vars"].get(args["expression"], ""), "variablesReference": 0})
     elif cmd == "variables":
-        if stops[current].get("stall") and not fixed:
-            stalled = req
-            continue
-        if req["arguments"]["variablesReference"] == 1:
+        ref = req["arguments"]["variablesReference"]
+        containers = stops[current].get("containers", {})
+        if ref == 1:
             vs = [{"name": k, "value": v, "variablesReference": 0} for k, v in stops[current]["vars"].items()]
+            vs += [{"name": k, "value": "", "variablesReference": 100 + i} for i, k in enumerate(containers)]
+        elif ref >= 100:
+            kids = list(containers.values())[ref - 100]
+            vs = [{"name": str(i), "value": v, "variablesReference": 0} for i, v in enumerate(kids)]
         else:
             vs = [{"name": "should_not_be_read", "value": "1", "variablesReference": 0}]
         respond(req, {"variables": vs})

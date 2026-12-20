@@ -108,7 +108,7 @@ makes jumping to any step instant afterwards. Long runs are cut off at `--max-ev
 |---|---|---|---|---|
 | Go | Delve 1.25 | 71 | 0.9 s | ~80 events/s |
 | C | gdb 15 | 99 | 0.7 s | ~140 events/s |
-| C++ | gdb 15 | 71 | 26 s | ~3 events/s (see the limit below) |
+| C++ | gdb 15 | 71 | 3.1 s | ~23 events/s |
 | Python | debugpy 1.8 | 71 | 15 s | ~5 events/s |
 
 Stepping through a debugger costs 3-4 protocol round trips per line, so this path is for
@@ -124,11 +124,12 @@ right choice and the DAP path mainly shows that one recorder serves many languag
   Return values are not captured.
 - Variable values are short strings (long containers are abbreviated), not live objects.
 - **C++ and uninitialised containers:** gdb's `std::map`/`std::vector` pretty-printers hang
-  while a container has not been constructed yet (it reads garbage memory). timewarp gives
-  every variable read a 3 s limit, cancels a stalled read, turns the pretty-printers off for
-  that one step and turns them back on at the next. Containers show as
-  `std::map with 2 elements` normally and as raw internals during those steps, and each such
-  step costs ~3 s. That is why the C++ example is slow. Compiling with `-O0 -g` avoids most surprises.
+  while a container has not been constructed yet (they read garbage memory). To avoid that,
+  timewarp lists the locals with pretty-printing off, then asks for each container's readable
+  form separately with a 1 s limit (`std::vector of length 3, capacity 3 = [3, 5, 2]`). A read
+  that stalls is cancelled, the plain expansion is shown instead, and that variable is not asked
+  again for the next 2, then 4, then 8 steps. This took the C++ example from 26 s to 3 s.
+  Steps right after a declaration can still show raw internals for a variable or two.
 - Go, C and C++ were verified with Delve 1.25 and gdb 15. Other adapters (js-debug, Java, ...)
   should work through `--adapter-cmd` but have **not been tested** yet.
 - Generators are recorded, but each resume appears as a new call.
@@ -138,7 +139,6 @@ right choice and the DAP path mainly shows that one recorder serves many languag
 - [x] Language-neutral trace format, Python recorder, replay engine, web UI
 - [x] Other languages through the Debug Adapter Protocol (Go, C and C++ verified)
 - [ ] Verify more adapters: JavaScript (js-debug), Java, Rust
-- [ ] Faster C++ recording: remember which variables stall instead of retrying each step
 - [ ] Compare two traces (find the first step where two runs diverge)
 - [ ] Multi-thread and `asyncio` support
 - [ ] "Why did this change?": jump to the previous write of a variable
