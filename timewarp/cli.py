@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import shlex
 import sys
 
+from .dap import Adapter, DapError, record_dap
 from .pytracer import record
 from .replay import Replay
 from .server import serve
@@ -32,7 +35,14 @@ def main(argv=None) -> int:
     p_rec.add_argument("script")
     p_rec.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the script")
     p_rec.add_argument("-o", "--output", help="trace file (default: <script>.twt)")
-    p_rec.add_argument("--max-events", type=int, default=500_000)
+    p_rec.add_argument("-l", "--language", default="python", choices=["python", "go", "c"],
+                       help="python uses the built-in tracer; go and c (and --dap) drive a debug adapter")
+    p_rec.add_argument("--dap", action="store_true", help="record Python through debugpy instead of the built-in tracer")
+    p_rec.add_argument("--root", help="only record code under this directory (default: the program's directory)")
+    p_rec.add_argument("--adapter-cmd", help="command of any other DAP adapter, e.g. 'node js-debug/src/dapDebugServer.js {port}'")
+    p_rec.add_argument("--launch-json", help="JSON arguments for the adapter's launch request (with --adapter-cmd)")
+    p_rec.add_argument("--max-events", type=int, default=None,
+                       help="stop recording after this many events (default 500000, or 100000 via DAP)")
     p_rec.add_argument("--replay", action="store_true", help="open the viewer afterwards")
 
     p_play = sub.add_parser("replay", help="open a trace in the browser")
@@ -47,11 +57,27 @@ def main(argv=None) -> int:
 
     if ns.cmd == "record":
         out = ns.output or os.path.splitext(ns.script)[0] + ".twt"
-        trace = record(ns.script, ns.args, max_events=ns.max_events)
+        use_dap = ns.dap or ns.language != "python" or bool(ns.adapter_cmd)
+        if not use_dap:
+            trace = record(ns.script, ns.args, max_events=ns.max_events or 500_000)
+        else:
+            adapter = None
+            if ns.adapter_cmd:
+                launch = json.loads(ns.launch_json or "{}")
+                launch.setdefault("program", os.path.realpath(ns.script))
+                launch.setdefault("args", ns.args)
+                adapter = Adapter(ns.language, shlex.split(ns.adapter_cmd), launch, tcp="{port}" in ns.adapter_cmd)
+            try:
+                trace = record_dap(ns.language, ns.script, ns.args, root=ns.root,
+                                   max_events=ns.max_events or 100_000, adapter=adapter)
+            except DapError as exc:
+                print("timewarp: %s" % exc, file=sys.stderr)
+                return 1
         trace.save(out)
         print("\nrecorded %d events -> %s" % (len(trace), out), file=sys.stderr)
         if trace.meta.get("error"):
-            print("the program crashed:\n" + trace.meta["error"], file=sys.stderr)
+            what = "the debug adapter reported" if use_dap else "the program crashed"
+            print(what + ":\n" + trace.meta["error"], file=sys.stderr)
         if ns.replay:
             serve(Replay(trace))
         return 0
