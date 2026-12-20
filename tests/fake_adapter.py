@@ -15,6 +15,8 @@ rin, rout = sys.stdin.buffer, sys.stdout.buffer
 seq = 0
 current = -1
 pending_launch = None
+stalled = None   # a `variables` request we deliberately never answer (until cancelled)
+fixed = False    # set by evaluate("... disable ..."), cleared by evaluate("... enable ...")
 
 
 def send(msg):
@@ -84,7 +86,19 @@ while True:
     elif cmd == "scopes":
         respond(req, {"scopes": [{"name": "Locals", "variablesReference": 1, "expensive": False},
                                  {"name": "Globals", "variablesReference": 2, "expensive": True}]})
+    elif cmd == "cancel":
+        respond(req)
+        if stalled:
+            send({"type": "response", "request_seq": stalled["seq"], "command": "variables",
+                  "success": False, "message": "cancelled"})
+            stalled = None
+    elif cmd == "evaluate":
+        fixed = "disable" in req["arguments"]["expression"]
+        respond(req, {"result": "", "variablesReference": 0})
     elif cmd == "variables":
+        if stops[current].get("stall") and not fixed:
+            stalled = req
+            continue
         if req["arguments"]["variablesReference"] == 1:
             vs = [{"name": k, "value": v, "variablesReference": 0} for k, v in stops[current]["vars"].items()]
         else:

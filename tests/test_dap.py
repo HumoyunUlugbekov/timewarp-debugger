@@ -85,6 +85,37 @@ def test_max_events_truncates(tmp_path):
     assert len([e for e in trace.events if e["k"] != "return"]) == 5
 
 
+def test_stalled_variables_are_cancelled_fixed_and_restored(tmp_path):
+    main = lambda line: {"name": "main", "line": line}
+    src = tmp_path / "prog.py"
+    src.write_text("x\n" * 20)
+    script = tmp_path / "script.json"
+    stops = [
+        {"frames": [main(1)], "vars": {"a": "1"}},
+        {"frames": [main(2)], "vars": {"a": "2"}, "stall": True},   # adapter hangs on this one
+        {"frames": [main(3)], "vars": {"a": "3"}, "stall": True},   # ...and would hang again if not restored
+    ]
+    for st in stops:
+        st["frames"][0]["path"] = str(src)
+    script.write_text(json.dumps({"stops": stops}))
+    os.environ["FAKE_SCRIPT"] = str(script)
+    import timewarp.dap as dap
+
+    old = dap.VARIABLES_TIMEOUT
+    dap.VARIABLES_TIMEOUT = 0.5
+    try:
+        adapter = Adapter("fake", [sys.executable, os.path.join(HERE, "fake_adapter.py")], {"program": str(src)},
+                          stall_fix="disable pretty-printer", stall_restore="enable pretty-printer")
+        logs = []
+        trace = record_dap("fake", str(src), adapter=adapter, root=str(tmp_path), log=logs.append)
+    finally:
+        dap.VARIABLES_TIMEOUT = old
+    assert trace.meta["error"] is None
+    # every stop still produced its values: the stall was cancelled and the read retried
+    assert [e["c"].get("a") for e in trace.events if e["k"] != "return"] == ["1", "2", "3"]
+    assert len(logs) == 2  # fixed twice: once per stalled stop, restored in between
+
+
 def test_missing_adapter_gives_clear_error(tmp_path):
     adapter = Adapter("nope", [str(tmp_path / "does-not-exist")], {})
     with pytest.raises((DapError, OSError)):
@@ -159,3 +190,31 @@ def test_c_via_gdb(tmp_path):
     assert _names(r) == ["main", "bubble_sort"]
     assert r.output_at(len(r) - 1).strip() == "1 2 3 5 7 9"
     assert "[1, 2, 3, 5, 7, 9]" in _final_vars(r)["items"]
+
+
+@pytest.mark.skipif(not (_gdb_dap_usable() and shutil.which("g++")), reason="g++ and gdb >= 14 (DAP) not installed")
+def test_cpp_via_gdb(tmp_path):
+    exe = str(tmp_path / "inventory")
+    subprocess.run(["g++", "-g", "-O0", "-o", exe, os.path.join(EXAMPLES, "cpp", "inventory.cpp")], check=True)
+    trace = record_dap("cpp", exe, root=os.path.join(EXAMPLES, "cpp"))
+    assert trace.meta["error"] is None
+    r = Replay(trace)
+    tree = r.call_tree()[0]
+    assert tree["name"] == "main"
+    assert {"Inventory::add", "Inventory::remove"} <= {c["name"] for c in tree["children"]}
+    assert r.output_at(len(r) - 1).strip() == "total=6 ok=1 fail=0"
+    assert "2 elements" in _final_vars(r)["inv"]
+
+
+@pytest.mark.skipif(not _gdb_dap_usable(), reason="gcc and gdb >= 14 (DAP) not installed")
+def test_c_structs_and_recursion(tmp_path):
+    exe = str(tmp_path / "linked_list")
+    subprocess.run(["gcc", "-g", "-O0", "-o", exe, os.path.join(EXAMPLES, "c", "linked_list.c")], check=True)
+    trace = record_dap("c", exe, root=os.path.join(EXAMPLES, "c"))
+    assert trace.meta["error"] is None
+    r = Replay(trace)
+    assert r.output_at(len(r) - 1).strip() == "total=100"
+    assert sum(1 for e in trace.events if e["k"] == "call" and e["n"] == "push") == 4
+    depth = max(e["d"] for e in trace.events if e["n"] == "sum")
+    assert depth == 6  # main + sum() recursing 5 times (4 nodes + the NULL case)
+    assert _final_vars(r)["total"] == "100"

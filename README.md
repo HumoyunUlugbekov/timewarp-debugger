@@ -15,7 +15,7 @@ step, without re-running anything.
 - **Captured output**: `print` output appears at the step that produced it
 - **Crash analysis**: if the program raises, the trace is kept up to the crash, so you can step backward from the exception
 - **Self-contained traces**: a `.twt` file embeds the source code, so you can replay it on another machine
-- **Multiple languages**: Python, Go and C are verified end to end; any other language with a [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) debugger can be plugged in
+- **Multiple languages**: Python, Go, C and C++ are verified end to end; any other language with a [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) debugger can be plugged in
 - **Zero dependencies**: standard library only (the debug adapters are separate tools)
 
 ## Quick start
@@ -41,9 +41,13 @@ which timewarp drives automatically (it single-steps the program and records eve
 # Go: needs Go and Delve (go install github.com/go-delve/delve/cmd/dlv@latest)
 timewarp record -l go -o go.twt examples/go/bubble_sort.go
 
-# C (also works for C++/Rust binaries): needs gdb 14+; compile with -g
+# C: needs gdb 14+; compile with -g
 gcc -g -O0 -o bubble_sort examples/c/bubble_sort.c
 timewarp record -l c --root examples/c -o c.twt ./bubble_sort
+
+# C++: same, with classes, methods and the standard library
+g++ -g -O0 -o inventory examples/cpp/inventory.cpp
+timewarp record -l cpp --root examples/cpp -o cpp.twt ./inventory
 
 # Python through debugpy instead of the built-in tracer (pip install debugpy)
 timewarp record --dap -o py.twt examples/fib.py
@@ -104,6 +108,7 @@ makes jumping to any step instant afterwards. Long runs are cut off at `--max-ev
 |---|---|---|---|---|
 | Go | Delve 1.25 | 71 | 0.9 s | ~80 events/s |
 | C | gdb 15 | 99 | 0.7 s | ~140 events/s |
+| C++ | gdb 15 | 71 | 26 s | ~3 events/s (see the limit below) |
 | Python | debugpy 1.8 | 71 | 15 s | ~5 events/s |
 
 Stepping through a debugger costs 3-4 protocol round trips per line, so this path is for
@@ -118,15 +123,22 @@ right choice and the DAP path mainly shows that one recorder serves many languag
   frames of the stack keep the values they had when the program last stopped in them.
   Return values are not captured.
 - Variable values are short strings (long containers are abbreviated), not live objects.
-- Go and C were verified with Delve 1.25 and gdb 15. Other adapters (js-debug, Java, ...)
+- **C++ and uninitialised containers:** gdb's `std::map`/`std::vector` pretty-printers hang
+  while a container has not been constructed yet (it reads garbage memory). timewarp gives
+  every variable read a 3 s limit, cancels a stalled read, turns the pretty-printers off for
+  that one step and turns them back on at the next. Containers show as
+  `std::map with 2 elements` normally and as raw internals during those steps, and each such
+  step costs ~3 s. That is why the C++ example is slow. Compiling with `-O0 -g` avoids most surprises.
+- Go, C and C++ were verified with Delve 1.25 and gdb 15. Other adapters (js-debug, Java, ...)
   should work through `--adapter-cmd` but have **not been tested** yet.
 - Generators are recorded, but each resume appears as a new call.
 
 ## Roadmap
 
 - [x] Language-neutral trace format, Python recorder, replay engine, web UI
-- [x] Other languages through the Debug Adapter Protocol (Go and C verified)
+- [x] Other languages through the Debug Adapter Protocol (Go, C and C++ verified)
 - [ ] Verify more adapters: JavaScript (js-debug), Java, Rust
+- [ ] Faster C++ recording: remember which variables stall instead of retrying each step
 - [ ] Compare two traces (find the first step where two runs diverge)
 - [ ] Multi-thread and `asyncio` support
 - [ ] "Why did this change?": jump to the previous write of a variable

@@ -35,8 +35,8 @@ def main(argv=None) -> int:
     p_rec.add_argument("script")
     p_rec.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the script")
     p_rec.add_argument("-o", "--output", help="trace file (default: <script>.twt)")
-    p_rec.add_argument("-l", "--language", default="python", choices=["python", "go", "c"],
-                       help="python uses the built-in tracer; go and c (and --dap) drive a debug adapter")
+    p_rec.add_argument("-l", "--language", default="python", choices=["python", "go", "c", "cpp"],
+                       help="python uses the built-in tracer; go, c and cpp (and --dap) drive a debug adapter")
     p_rec.add_argument("--dap", action="store_true", help="record Python through debugpy instead of the built-in tracer")
     p_rec.add_argument("--root", help="only record code under this directory (default: the program's directory)")
     p_rec.add_argument("--adapter-cmd", help="command of any other DAP adapter, e.g. 'node js-debug/src/dapDebugServer.js {port}'")

@@ -31,6 +31,7 @@ from .trace import Trace
 
 REQUEST_TIMEOUT = 30.0
 LAUNCH_TIMEOUT = 180.0  # compiling a Go program can take a while
+VARIABLES_TIMEOUT = 3.0  # reading variables normally takes milliseconds
 MAX_STACK = 64
 MAX_VALUE = 80
 
@@ -39,6 +40,10 @@ _SKIP_VARIABLE_TYPES = {"function", "module", "type", "builtin_function_or_metho
 
 
 class DapError(Exception):
+    pass
+
+
+class DapTimeout(DapError):
     pass
 
 
@@ -120,7 +125,7 @@ class DapClient:
     def wait(self, seq: int, timeout: float = REQUEST_TIMEOUT) -> Dict[str, Any]:
         waiter = self._waiters[seq]
         if not waiter[0].wait(timeout):
-            raise DapError("timed out waiting for the debug adapter")
+            raise DapTimeout("timed out waiting for the debug adapter")
         self._waiters.pop(seq, None)
         resp = waiter[1]
         if resp is None:
@@ -134,6 +139,20 @@ class DapClient:
                 timeout: float = REQUEST_TIMEOUT) -> Dict[str, Any]:
         return self.wait(self.send(command, arguments), timeout)
 
+    def request_or_cancel(self, command: str, arguments: Optional[Dict[str, Any]] = None,
+                          timeout: float = REQUEST_TIMEOUT) -> Dict[str, Any]:
+        """Like request(), but a request that stalls is cancelled so the adapter stays usable."""
+        seq = self.send(command, arguments)
+        try:
+            return self.wait(seq, timeout)
+        except DapTimeout:
+            try:
+                self.request("cancel", {"requestId": seq}, 5)
+                self.wait(seq, 5)  # the cancelled request still gets its (failed) response
+            except DapError:
+                pass
+            raise
+
 
 # --------------------------------------------------------------- adapters
 @dataclass
@@ -146,6 +165,10 @@ class Adapter:
     tcp: bool = False  # adapter listens on a port ({port} in command) instead of stdio
     entry_function: Optional[str] = None  # run to this function first (Go: main.main)
     launch_first: bool = False  # adapter finishes `launch` before it accepts configuration (Delve)
+    # command run (as a debugger console command) when reading variables stalls; gdb's C++
+    # pretty-printers can hang on containers that are not constructed yet
+    stall_fix: Optional[str] = None
+    stall_restore: Optional[str] = None  # undoes stall_fix at the next stop
     adapter_id: str = "timewarp"
 
 
@@ -173,13 +196,15 @@ def preset(language: str, program: str, args: List[str], root: str) -> Adapter:
         return Adapter("go", [dlv, "dap", "--listen=127.0.0.1:{port}"], {
             "mode": "debug", "program": program, "args": args, "cwd": root, "stopOnEntry": False},
             tcp=True, entry_function="main.main", launch_first=True, adapter_id="go")
-    if language == "c":  # also C++ and Rust: pass the compiled binary, built with -g
+    if language in ("c", "cpp"):  # pass the compiled binary, built with -g
+        language = language
         gdb = _find("gdb")
         if not gdb:
             raise DapError("gdb not found (gdb 14 or newer is needed for its DAP mode)")
-        return Adapter("c", [gdb, "-i", "dap"], {
+        return Adapter(language, [gdb, "-i", "dap"], {
             "program": program, "args": args, "cwd": root,
-            "stopAtBeginningOfMainSubprogram": True}, adapter_id="gdb")
+            "stopAtBeginningOfMainSubprogram": True}, adapter_id="gdb",
+            stall_fix="disable pretty-printer", stall_restore="enable pretty-printer")
     raise DapError("no built-in adapter for %r (use --adapter-cmd for others)" % language)
 
 
@@ -213,6 +238,7 @@ class DapRecorder:
         self._reached_user_code = False
         self._outside = 0
         self._running = False
+        self._stall_fixed = False
         self._out_lock = threading.Lock()
 
     # ---- connection
@@ -291,27 +317,42 @@ class DapRecorder:
             ev["r"] = r
         self.trace.events.append(ev)
 
+    def _variables(self, reference: int, frame_id: int) -> List[Dict[str, Any]]:
+        try:
+            body = self._client.request_or_cancel("variables", {"variablesReference": reference}, VARIABLES_TIMEOUT)
+        except DapTimeout:
+            if not self.adapter.stall_fix or self._stall_fixed:
+                return []
+            self._stall_fixed = True
+            self._log("reading variables stalled; applying %r" % self.adapter.stall_fix)
+            self._client.request("evaluate", {"expression": self.adapter.stall_fix, "context": "repl",
+                                              "frameId": frame_id}, 15)
+            try:
+                body = self._client.request_or_cancel("variables", {"variablesReference": reference}, VARIABLES_TIMEOUT)
+            except DapError:
+                return []
+        return body.get("variables", [])
+
     def _locals(self, frame_id: int) -> Dict[str, str]:
         out: Dict[str, str] = {}
         scopes = self._client.request("scopes", {"frameId": frame_id}).get("scopes", [])
         wanted = [s for s in scopes if any(w in s.get("name", "").lower() for w in ("local", "argument"))]
         for scope in wanted or scopes[:1]:
-            body = self._client.request("variables", {"variablesReference": scope["variablesReference"]})
-            for var in body.get("variables", []):
+            for var in self._variables(scope["variablesReference"], frame_id):
                 name = var.get("name", "")
                 if (name.startswith(("__", "~")) or name in _SKIP_VARIABLE_NAMES
                         or var.get("type") in _SKIP_VARIABLE_TYPES):
                     continue
                 value = var.get("value", "")
                 if (not value or value.endswith("{...}")) and var.get("variablesReference"):
-                    value = self._expand(var["variablesReference"], value)
+                    value = self._expand(var["variablesReference"], value, frame_id)
                 out[name] = _short(value)
         return out
 
-    def _expand(self, reference: int, fallback: str) -> str:
+    def _expand(self, reference: int, fallback: str, frame_id: int) -> str:
         """Some adapters (gdb) give arrays/structs an empty value: show their first items."""
         try:
-            children = self._client.request("variables", {"variablesReference": reference}).get("variables", [])
+            children = self._variables(reference, frame_id)
         except DapError:
             return fallback
         if not children:
@@ -333,6 +374,13 @@ class DapRecorder:
         frames = self._client.request("stackTrace", {"threadId": thread, "levels": MAX_STACK}).get("stackFrames", [])
         if not frames or not self._is_user(frames[0]):
             return False
+        if self._stall_fixed and self.adapter.stall_restore:  # the stall was about uninitialised data: try normally again
+            try:
+                self._client.request("evaluate", {"expression": self.adapter.stall_restore, "context": "repl",
+                                                  "frameId": frames[0]["id"]}, 15)
+            except DapError:
+                pass
+            self._stall_fixed = False
         self._reached_user_code = True
         user = [f for f in reversed(frames) if self._is_user(f)]  # bottom first
         names = [f["name"] for f in user]
